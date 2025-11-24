@@ -1,0 +1,586 @@
+"""
+Data Quality Monitor for Palm Plantation ETL
+Integration Task 01: Data Pipeline & ETL
+
+Monitors data quality, performance metrics, and provides
+real-time quality reporting for the ETL pipeline.
+"""
+
+import logging
+from typing import Dict, List, Optional, Tuple
+from datetime import datetime, timezone
+import statistics
+from sqlalchemy.orm import Session
+from sqlalchemy import func, text
+import pandas as pd
+
+from ..database import SessionLocal
+from ..models import PlantationProduction, PlantationEstate, BSPDomainMetrics
+
+logger = logging.getLogger(__name__)
+
+class DataQualityMonitor:
+    """
+    Data quality monitoring service for palm plantation ETL pipeline.
+    
+    Provides comprehensive data quality assessment, anomaly detection,
+    and performance monitoring capabilities.
+    """
+    
+    def __init__(self, session: Session = None):
+        self.session = session or SessionLocal()
+        self.quality_thresholds = {
+            'efficiency_min': 0.60,  # Minimum 60% TBS efficiency
+            'efficiency_max': 0.85,  # Maximum 85% TBS efficiency
+            'cpo_yield_min': 0.18,   # Minimum 18% CPO yield
+            'cpo_yield_max': 0.25,   # Maximum 25% CPO yield
+            'pk_yield_min': 0.04,    # Minimum 4% PK yield
+            'pk_yield_max': 0.08,    # Maximum 8% PK yield
+            'budget_variance_warning': 0.15,  # 15% budget variance warning
+            'budget_variance_critical': 0.25, # 25% budget variance critical
+            'zero_production_threshold': 0.3, # 30% zero production records threshold
+            'data_freshness_hours': 24  # Data older than 24 hours
+        }
+    
+    def assess_overall_data_quality(self) -> Dict:
+        """
+        Assess overall data quality across all metrics.
+        
+        Returns:
+            Comprehensive data quality assessment
+        """
+        logger.info("Assessing overall data quality...")
+        
+        try:
+            # Get basic statistics
+            total_records = self.session.query(PlantationProduction).count()
+            
+            if total_records == 0:
+                return {
+                    'status': 'no_data',
+                    'message': 'No production data available for quality assessment',
+                    'quality_score': 0.0
+                }
+            
+            # Calculate component scores
+            efficiency_score = self._assess_efficiency_quality()
+            yield_score = self._assess_yield_quality()
+            budget_score = self._assess_budget_quality()
+            completeness_score = self._assess_data_completeness()
+            freshness_score = self._assess_data_freshness()
+            consistency_score = self._assess_data_consistency()
+            
+            # Calculate overall quality score
+            component_scores = {
+                'efficiency': efficiency_score,
+                'yield': yield_score,
+                'budget': budget_score,
+                'completeness': completeness_score,
+                'freshness': freshness_score,
+                'consistency': consistency_score
+            }
+            
+            # Weighted average (efficiency 25%, yield 25%, budget 20%, completeness 15%, freshness 10%, consistency 5%)
+            weights = {
+                'efficiency': 0.25,
+                'yield': 0.25,
+                'budget': 0.20,
+                'completeness': 0.15,
+                'freshness': 0.10,
+                'consistency': 0.05
+            }
+            
+            overall_score = sum(
+                component_scores[component] * weights[component]
+                for component in component_scores.keys()
+            )
+            
+            # Determine quality grade
+            quality_grade = self._determine_quality_grade(overall_score)
+            
+            # Identify key issues
+            key_issues = self._identify_key_issues(component_scores)
+            
+            # Generate recommendations
+            recommendations = self._generate_quality_recommendations(component_scores, key_issues)
+            
+            return {
+                'timestamp': datetime.now(timezone.utc).isoformat(),
+                'overall_quality_score': round(overall_score, 2),
+                'quality_grade': quality_grade,
+                'total_records': total_records,
+                'component_scores': component_scores,
+                'key_issues': key_issues,
+                'recommendations': recommendations,
+                'status': 'healthy' if overall_score >= 80 else 'needs_attention'
+            }
+            
+        except Exception as e:
+            logger.error(f"Data quality assessment failed: {e}")
+            return {
+                'status': 'error',
+                'message': str(e),
+                'quality_score': 0.0
+            }
+    
+    def _assess_efficiency_quality(self) -> float:
+        """Assess TBS processing efficiency quality."""
+        try:
+            # Get efficiency statistics
+            stats = self.session.query(
+                func.avg(PlantationProduction.tbs_efficiency).label('avg_efficiency'),
+                func.stddev(PlantationProduction.tbs_efficiency).label('std_efficiency'),
+                func.count(PlantationProduction.tbs_efficiency).label('total_count')
+            ).first()
+            
+            avg_efficiency = stats.avg_efficiency or 0
+            std_efficiency = stats.std_efficiency or 0
+            
+            # Score based on average efficiency and consistency
+            avg_score = min(avg_efficiency / self.quality_thresholds['efficiency_max'] * 100, 100)
+            
+            # Consistency penalty (high standard deviation is bad)
+            consistency_penalty = min(std_efficiency * 100, 30)
+            
+            final_score = max(0, avg_score - consistency_penalty)
+            
+            logger.debug(f"Efficiency quality: avg={avg_efficiency:.3f}, std={std_efficiency:.3f}, score={final_score:.1f}")
+            
+            return final_score
+            
+        except Exception as e:
+            logger.error(f"Efficiency quality assessment failed: {e}")
+            return 0.0
+    
+    def _assess_yield_quality(self) -> float:
+        """Assess CPO and PK yield quality."""
+        try:
+            # Get yield statistics
+            stats = self.session.query(
+                func.avg(PlantationProduction.cpo_yield).label('avg_cpo_yield'),
+                func.avg(PlantationProduction.pk_yield).label('avg_pk_yield'),
+                func.stddev(PlantationProduction.cpo_yield).label('std_cpo_yield'),
+                func.stddev(PlantationProduction.pk_yield).label('std_pk_yield')
+            ).first()
+            
+            avg_cpo_yield = stats.avg_cpo_yield or 0
+            avg_pk_yield = stats.avg_pk_yield or 0
+            std_cpo_yield = stats.std_cpo_yield or 0
+            std_pk_yield = stats.std_pk_yield or 0
+            
+            # Score CPO yield
+            cpo_score = 100
+            if avg_cpo_yield < self.quality_thresholds['cpo_yield_min']:
+                cpo_score = (avg_cpo_yield / self.quality_thresholds['cpo_yield_min']) * 70
+            elif avg_cpo_yield > self.quality_thresholds['cpo_yield_max']:
+                cpo_score = max(0, 100 - ((avg_cpo_yield - self.quality_thresholds['cpo_yield_max']) / self.quality_thresholds['cpo_yield_max'] * 100))
+            
+            # Score PK yield
+            pk_score = 100
+            if avg_pk_yield < self.quality_thresholds['pk_yield_min']:
+                pk_score = (avg_pk_yield / self.quality_thresholds['pk_yield_min']) * 70
+            elif avg_pk_yield > self.quality_thresholds['pk_yield_max']:
+                pk_score = max(0, 100 - ((avg_pk_yield - self.quality_thresholds['pk_yield_max']) / self.quality_thresholds['pk_yield_max'] * 100))
+            
+            # Consistency penalty
+            consistency_penalty = ((std_cpo_yield + std_pk_yield) * 100) / 2
+            final_score = max(0, (cpo_score + pk_score) / 2 - consistency_penalty)
+            
+            logger.debug(f"Yield quality: CPO={avg_cpo_yield:.3f}, PK={avg_pk_yield:.3f}, score={final_score:.1f}")
+            
+            return final_score
+            
+        except Exception as e:
+            logger.error(f"Yield quality assessment failed: {e}")
+            return 0.0
+    
+    def _assess_budget_quality(self) -> float:
+        """Assess budget achievement quality."""
+        try:
+            # Get budget variance statistics
+            stats = self.session.query(
+                func.avg(PlantationProduction.budget_achievement_ffb).label('avg_ffb_budget'),
+                func.avg(PlantationProduction.budget_achievement_cpo).label('avg_cpo_budget'),
+                func.avg(PlantationProduction.budget_achievement_pk).label('avg_pk_budget'),
+                func.stddev(PlantationProduction.budget_achievement_ffb).label('std_budget')
+            ).first()
+            
+            avg_ffb_budget = stats.avg_ffb_budget or 0
+            avg_cpo_budget = stats.avg_cpo_budget or 0
+            avg_pk_budget = stats.avg_pk_budget or 0
+            std_budget = stats.std_budget or 0
+            
+            # Score based on how close to 100% achievement
+            target_achievement = 1.0
+            ffb_score = max(0, 100 - abs(avg_ffb_budget - target_achievement) * 100)
+            cpo_score = max(0, 100 - abs(avg_cpo_budget - target_achievement) * 100)
+            pk_score = max(0, 100 - abs(avg_pk_budget - target_achievement) * 100)
+            
+            # Consistency penalty
+            consistency_penalty = std_budget * 50
+            
+            final_score = max(0, (ffb_score + cpo_score + pk_score) / 3 - consistency_penalty)
+            
+            logger.debug(f"Budget quality: FFB={avg_ffb_budget:.3f}, CPO={avg_cpo_budget:.3f}, PK={avg_pk_budget:.3f}, score={final_score:.1f}")
+            
+            return final_score
+            
+        except Exception as e:
+            logger.error(f"Budget quality assessment failed: {e}")
+            return 0.0
+    
+    def _assess_data_completeness(self) -> float:
+        """Assess data completeness and coverage."""
+        try:
+            # Check for missing values in key fields
+            missing_tbs = self.session.query(PlantationProduction).filter(
+                PlantationProduction.tbs_receive == 0
+            ).count()
+            
+            missing_ffb = self.session.query(PlantationProduction).filter(
+                PlantationProduction.ffb_process == 0
+            ).count()
+            
+            total_records = self.session.query(PlantationProduction).count()
+            
+            if total_records == 0:
+                return 0.0
+            
+            # Calculate completeness scores
+            tbs_completeness = (1 - missing_tbs / total_records) * 100
+            ffb_completeness = (1 - missing_ffb / total_records) * 100
+            
+            # Check date coverage
+            date_stats = self.session.query(
+                func.min(PlantationProduction.production_date).label('min_date'),
+                func.max(PlantationProduction.production_date).label('max_date')
+            ).first()
+            
+            if date_stats.min_date and date_stats.max_date:
+                date_range_days = (date_stats.max_date - date_stats.min_date).days
+                expected_records = date_range_days + 1
+                coverage_score = min(100, (total_records / expected_records) * 100)
+            else:
+                coverage_score = 0
+            
+            # Overall completeness score
+            final_score = (tbs_completeness + ffb_completeness + coverage_score) / 3
+            
+            logger.debug(f"Data completeness: TBS={tbs_completeness:.1f}%, FFB={ffb_completeness:.1f}%, Coverage={coverage_score:.1f}%, Score={final_score:.1f}")
+            
+            return final_score
+            
+        except Exception as e:
+            logger.error(f"Data completeness assessment failed: {e}")
+            return 0.0
+    
+    def _assess_data_freshness(self) -> float:
+        """Assess data freshness and timeliness."""
+        try:
+            # Get latest production date
+            latest_date = self.session.query(
+                func.max(PlantationProduction.production_date)
+            ).scalar()
+            
+            if not latest_date:
+                return 0.0
+            
+            # Calculate hours since latest data
+            hours_old = (datetime.now(timezone.utc) - latest_date).total_seconds() / 3600
+            
+            if hours_old <= self.quality_thresholds['data_freshness_hours']:
+                freshness_score = 100
+            elif hours_old <= self.quality_thresholds['data_freshness_hours'] * 2:
+                freshness_score = 70  # Degraded
+            else:
+                freshness_score = 30  # Poor
+            
+            logger.debug(f"Data freshness: {hours_old:.1f} hours old, score={freshness_score:.1f}")
+            
+            return freshness_score
+            
+        except Exception as e:
+            logger.error(f"Data freshness assessment failed: {e}")
+            return 0.0
+    
+    def _assess_data_consistency(self) -> float:
+        """Assess data consistency and business rule compliance."""
+        try:
+            # Check business rule violations
+            total_records = self.session.query(PlantationProduction).count()
+            
+            if total_records == 0:
+                return 0.0
+            
+            # Check TBS reconciliation (should be approximately equal)
+            reconciliation_violations = self.session.query(PlantationProduction).filter(
+                func.abs(
+                    PlantationProduction.tbs_receive - 
+                    (PlantationProduction.tbs_home_ground + PlantationProduction.tbs_third_party)
+                ) > PlantationProduction.tbs_receive * 0.05  # 5% tolerance
+            ).count()
+            
+            # Check yield ranges
+            yield_violations = self.session.query(PlantationProduction).filter(
+                (PlantationProduction.cpo_yield < self.quality_thresholds['cpo_yield_min']) |
+                (PlantationProduction.cpo_yield > self.quality_thresholds['cpo_yield_max']) |
+                (PlantationProduction.pk_yield < self.quality_thresholds['pk_yield_min']) |
+                (PlantationProduction.pk_yield > self.quality_thresholds['pk_yield_max'])
+            ).count()
+            
+            # Calculate compliance rate
+            violation_rate = (reconciliation_violations + yield_violations) / total_records
+            consistency_score = max(0, (1 - violation_rate) * 100)
+            
+            logger.debug(f"Data consistency: violations={reconciliation_violations + yield_violations}/{total_records}, score={consistency_score:.1f}")
+            
+            return consistency_score
+            
+        except Exception as e:
+            logger.error(f"Data consistency assessment failed: {e}")
+            return 0.0
+    
+    def _determine_quality_grade(self, score: float) -> str:
+        """Determine quality grade based on score."""
+        if score >= 95:
+            return 'Excellent'
+        elif score >= 85:
+            return 'Good'
+        elif score >= 75:
+            return 'Fair'
+        elif score >= 65:
+            return 'Poor'
+        else:
+            return 'Critical'
+    
+    def _identify_key_issues(self, component_scores: Dict[str, float]) -> List[str]:
+        """Identify key quality issues."""
+        issues = []
+        
+        for component, score in component_scores.items():
+            if score < 60:
+                issues.append(f"{component.capitalize()} quality is critically low ({score:.1f}%)")
+            elif score < 75:
+                issues.append(f"{component.capitalize()} quality needs improvement ({score:.1f}%)")
+        
+        return issues
+    
+    def _generate_quality_recommendations(self, component_scores: Dict[str, float], 
+                                        issues: List[str]) -> List[str]:
+        """Generate actionable recommendations."""
+        recommendations = []
+        
+        if component_scores.get('efficiency', 0) < 75:
+            recommendations.append("Review TBS processing efficiency - check equipment and procedures")
+        
+        if component_scores.get('yield', 0) < 75:
+            recommendations.append("Investigate CPO/PK yield variations - optimize extraction processes")
+        
+        if component_scores.get('budget', 0) < 75:
+            recommendations.append("Analyze budget variance patterns - adjust forecasts or operations")
+        
+        if component_scores.get('completeness', 0) < 80:
+            recommendations.append("Ensure consistent data collection - address missing records")
+        
+        if component_scores.get('freshness', 0) < 80:
+            recommendations.append("Improve data pipeline timeliness - reduce processing delays")
+        
+        if component_scores.get('consistency', 0) < 80:
+            recommendations.append("Review data entry procedures - ensure business rule compliance")
+        
+        return recommendations
+    
+    def detect_data_anomalies(self, days_back: int = 30) -> Dict:
+        """
+        Detect statistical anomalies in recent production data.
+        
+        Args:
+            days_back: Number of days to analyze
+            
+        Returns:
+            Anomaly detection report
+        """
+        logger.info(f"Detecting anomalies in last {days_back} days...")
+        
+        try:
+            # Get recent data
+            cutoff_date = datetime.now(timezone.utc) - timedelta(days=days_back)
+            
+            recent_records = self.session.query(PlantationProduction).filter(
+                PlantationProduction.production_date >= cutoff_date
+            ).all()
+            
+            if not recent_records:
+                return {
+                    'status': 'no_recent_data',
+                    'message': f'No production data found for last {days_back} days'
+                }
+            
+            # Convert to DataFrame for analysis
+            data = []
+            for record in recent_records:
+                data.append({
+                    'date': record.production_date,
+                    'tbs_receive': record.tbs_receive,
+                    'tbs_efficiency': record.tbs_efficiency or 0,
+                    'cpo_yield': record.cpo_yield or 0,
+                    'cpo_produce': record.cpo_produce,
+                    'budget_achievement': record.budget_achievement_ffb or 0
+                })
+            
+            df = pd.DataFrame(data)
+            anomalies = []
+            
+            # Detect outliers using IQR method
+            metrics = ['tbs_receive', 'tbs_efficiency', 'cpo_yield', 'cpo_produce', 'budget_achievement']
+            
+            for metric in metrics:
+                if metric in df.columns:
+                    Q1 = df[metric].quantile(0.25)
+                    Q3 = df[metric].quantile(0.75)
+                    IQR = Q3 - Q1
+                    lower_bound = Q1 - 1.5 * IQR
+                    upper_bound = Q3 + 1.5 * IQR
+                    
+                    outliers = df[(df[metric] < lower_bound) | (df[metric] > upper_bound)]
+                    
+                    for _, outlier in outliers.iterrows():
+                        anomalies.append({
+                            'date': outlier['date'].date().isoformat(),
+                            'metric': metric,
+                            'value': outlier[metric],
+                            'expected_range': [round(lower_bound, 3), round(upper_bound, 3)],
+                            'type': 'statistical_outlier'
+                        })
+            
+            # Detect significant changes (more than 2 standard deviations)
+            df_sorted = df.sort_values('date')
+            
+            for metric in ['tbs_receive', 'tbs_efficiency', 'cpo_yield']:
+                if metric in df_sorted.columns:
+                    mean_val = df_sorted[metric].mean()
+                    std_val = df_sorted[metric].std()
+                    
+                    for i, row in df_sorted.iterrows():
+                        z_score = abs((row[metric] - mean_val) / std_val) if std_val > 0 else 0
+                        
+                        if z_score > 2:  # More than 2 standard deviations
+                            anomalies.append({
+                                'date': row['date'].date().isoformat(),
+                                'metric': metric,
+                                'value': row[metric],
+                                'expected_range': [round(mean_val - 2*std_val, 3), round(mean_val + 2*std_val, 3)],
+                                'type': 'significant_change'
+                            })
+            
+            return {
+                'status': 'completed',
+                'period_analyzed': days_back,
+                'total_records': len(recent_records),
+                'anomalies_found': len(anomalies),
+                'anomalies': anomalies[:50],  # Limit to first 50 anomalies
+                'analysis_timestamp': datetime.now(timezone.utc).isoformat()
+            }
+            
+        except Exception as e:
+            logger.error(f"Anomaly detection failed: {e}")
+            return {
+                'status': 'error',
+                'message': str(e)
+            }
+    
+    def generate_quality_report(self) -> str:
+        """
+        Generate comprehensive data quality report.
+        
+        Returns:
+            Formatted quality report
+        """
+        # Get overall quality assessment
+        quality_assessment = self.assess_overall_data_quality()
+        
+        # Get recent anomalies
+        anomalies = self.detect_data_anomalies()
+        
+        # Generate report
+        report_lines = [
+            "=" * 60,
+            "PALM PLANTATION DATA QUALITY REPORT",
+            "=" * 60,
+            f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            "",
+            "OVERALL QUALITY ASSESSMENT:",
+            f"Overall Score: {quality_assessment.get('overall_quality_score', 0):.1f}/100",
+            f"Quality Grade: {quality_assessment.get('quality_grade', 'Unknown')}",
+            f"Status: {quality_assessment.get('status', 'Unknown')}",
+            "",
+            "COMPONENT SCORES:"
+        ]
+        
+        component_scores = quality_assessment.get('component_scores', {})
+        for component, score in component_scores.items():
+            report_lines.append(f"  {component.capitalize():15}: {score:.1f}/100")
+        
+        report_lines.extend([
+            "",
+            "KEY ISSUES:"
+        ])
+        
+        key_issues = quality_assessment.get('key_issues', [])
+        if key_issues:
+            for issue in key_issues:
+                report_lines.append(f"  • {issue}")
+        else:
+            report_lines.append("  No major issues identified")
+        
+        report_lines.extend([
+            "",
+            "RECOMMENDATIONS:"
+        ])
+        
+        recommendations = quality_assessment.get('recommendations', [])
+        if recommendations:
+            for rec in recommendations:
+                report_lines.append(f"  • {rec}")
+        else:
+            report_lines.append("  No specific recommendations at this time")
+        
+        # Add anomaly summary
+        if anomalies.get('anomalies_found', 0) > 0:
+            report_lines.extend([
+                "",
+                f"ANOMALY DETECTION (Last {anomalies.get('period_analyzed', 0)} days):",
+                f"Anomalies Found: {anomalies.get('anomalies_found', 0)}",
+                "",
+                "RECENT ANOMALIES:"
+            ])
+            
+            recent_anomalies = anomalies.get('anomalies', [])[:5]  # Show first 5
+            for anomaly in recent_anomalies:
+                report_lines.append(
+                    f"  {anomaly['date']}: {anomaly['metric']} = {anomaly['value']} "
+                    f"(expected: {anomaly['expected_range'][0]:.3f} - {anomaly['expected_range'][1]:.3f})"
+                )
+        
+        report_lines.extend([
+            "",
+            "=" * 60,
+            "End of Report"
+        ])
+        
+        return "\n".join(report_lines)
+
+def get_data_quality_monitor(session: Session = None) -> DataQualityMonitor:
+    """Factory function to get DataQualityMonitor instance."""
+    return DataQualityMonitor(session)
+
+if __name__ == "__main__":
+    # Test the data quality monitor
+    monitor = DataQualityMonitor()
+    
+    # Generate quality report
+    print("Generating data quality report...")
+    report = monitor.generate_quality_report()
+    print(report)
+    
+    monitor.session.close()

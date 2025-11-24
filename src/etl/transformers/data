@@ -1,0 +1,380 @@
+"""
+Data Transformer for Palm Plantation ETL
+Integration Task 01: Data Pipeline & ETL
+
+Transforms raw palm plantation data into clean, processed format
+with calculations and business logic.
+"""
+
+import pandas as pd
+import logging
+from typing import Dict, List, Tuple, Optional
+from datetime import datetime, timezone
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+class DataTransformer:
+    """
+    Data transformation for palm plantation ETL pipeline.
+    
+    Handles date parsing, unit conversions, null handling,
+    and calculation of derived metrics.
+    """
+    
+    def __init__(self):
+        self.transformation_rules = {
+            'date_format': '%d/%m/%Y',
+            'timezone': 'UTC',
+            'precision': 4,  # Decimal places for calculations
+            'null_handling': 'zero_fill'  # Options: 'zero_fill', 'forward_fill', 'drop'
+        }
+    
+    def transform_dates(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Transform and standardize date columns.
+        
+        Args:
+            df: DataFrame with date columns
+            
+        Returns:
+            DataFrame with transformed dates
+        """
+        logger.info("Transforming date columns...")
+        
+        df_transformed = df.copy()
+        
+        # Transform RSDDT (production date)
+        try:
+            df_transformed['RSDDT'] = pd.to_datetime(
+                df_transformed['RSDDT'], 
+                format=self.transformation_rules['date_format'],
+                utc=True
+            )
+            
+            # Add derived date columns
+            df_transformed['production_year'] = df_transformed['RSDDT'].dt.year
+            df_transformed['production_month'] = df_transformed['RSDDT'].dt.month
+            df_transformed['production_day'] = df_transformed['RSDDT'].dt.day
+            df_transformed['production_weekday'] = df_transformed['RSDDT'].dt.dayofweek
+            df_transformed['production_day_of_year'] = df_transformed['RSDDT'].dt.dayofyear
+            
+            # Add period indicators
+            df_transformed['is_weekend'] = df_transformed['production_weekday'].isin([5, 6])
+            df_transformed['is_month_start'] = df_transformed['production_day'] <= 5
+            df_transformed['is_month_end'] = df_transformed['production_day'] >= 26
+            
+            logger.info(f"Date transformation successful for {len(df_transformed)} records")
+            
+        except Exception as e:
+            logger.error(f"Date transformation failed: {e}")
+            raise
+        
+        return df_transformed
+    
+    def transform_numeric_columns(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Transform and validate numeric columns.
+        
+        Args:
+            df: DataFrame with numeric columns
+            
+        Returns:
+            DataFrame with transformed numerics
+        """
+        logger.info("Transforming numeric columns...")
+        
+        df_transformed = df.copy()
+        
+        # Define numeric columns
+        numeric_columns = [
+            'TBSReceive', 'TBSHomeGround', 'TBSThirdParty', 'FFB_Process', 
+            'CPO_Produce', 'PK_Produce', 'FFB_Budget', 'CPO_Budget', 'PK_Budget'
+        ]
+        
+        for col in numeric_columns:
+            if col in df_transformed.columns:
+                try:
+                    # Convert to numeric, handling errors
+                    df_transformed[col] = pd.to_numeric(
+                        df_transformed[col], 
+                        errors='coerce'
+                    )
+                    
+                    # Apply null handling strategy
+                    if self.transformation_rules['null_handling'] == 'zero_fill':
+                        df_transformed[col] = df_transformed[col].fillna(0.0)
+                    elif self.transformation_rules['null_handling'] == 'forward_fill':
+                        df_transformed[col] = df_transformed[col].fillna(method='ffill')
+                    elif self.transformation_rules['null_handling'] == 'drop':
+                        df_transformed = df_transformed.dropna(subset=[col])
+                    
+                    # Round to specified precision
+                    df_transformed[col] = df_transformed[col].round(
+                        self.transformation_rules['precision']
+                    )
+                    
+                except Exception as e:
+                    logger.error(f"Failed to transform numeric column {col}: {e}")
+                    raise
+        
+        logger.info(f"Numeric transformation completed for {len(numeric_columns)} columns")
+        return df_transformed
+    
+    def calculate_tbs_metrics(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Calculate TBS (Tandan Buah Segar) related metrics.
+        
+        Args:
+            df: DataFrame with TBS data
+            
+        Returns:
+            DataFrame with calculated TBS metrics
+        """
+        logger.info("Calculating TBS metrics...")
+        
+        df_transformed = df.copy()
+        
+        # Calculate TBS reconciliation
+        df_transformed['tbs_reconciliation_diff'] = (
+            df_transformed['TBSReceive'] - 
+            (df_transformed['TBSHomeGround'] + df_transformed['TBSThirdParty'])
+        )
+        
+        # Calculate source percentages
+        total_tbs_sources = df_transformed['TBSHomeGround'] + df_transformed['TBSThirdParty']
+        
+        df_transformed['tbs_home_ground_percentage'] = np.where(
+            total_tbs_sources > 0,
+            (df_transformed['TBSHomeGround'] / total_tbs_sources * 100).round(2),
+            0.0
+        )
+        
+        df_transformed['tbs_third_party_percentage'] = np.where(
+            total_tbs_sources > 0,
+            (df_transformed['TBSThirdParty'] / total_tbs_sources * 100).round(2),
+            0.0
+        )
+        
+        # Calculate TBS processing efficiency
+        df_transformed['tbs_processing_efficiency'] = np.where(
+            df_transformed['TBSReceive'] > 0,
+            (df_transformed['FFB_Process'] / df_transformed['TBSReceive'] * 100).round(2),
+            0.0
+        )
+        
+        # Calculate source diversity index (0-1, higher = more balanced)
+        df_transformed['tbs_source_diversity'] = np.where(
+            total_tbs_sources > 0,
+            (2 * df_transformed['TBSHomeGround'] * df_transformed['TBSThirdParty'] / 
+             (total_tbs_sources * total_tbs_sources)).round(4),
+            0.0
+        )
+        
+        logger.info("TBS metrics calculation completed")
+        return df_transformed
+    
+    def calculate_processing_metrics(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Calculate processing and yield metrics.
+        
+        Args:
+            df: DataFrame with processing data
+            
+        Returns:
+            DataFrame with calculated processing metrics
+        """
+        logger.info("Calculating processing metrics...")
+        
+        df_transformed = df.copy()
+        
+        # Calculate CPO (Crude Palm Oil) yield
+        df_transformed['cpo_yield_percentage'] = np.where(
+            df_transformed['FFB_Process'] > 0,
+            (df_transformed['CPO_Produce'] / df_transformed['FFB_Process'] * 100).round(2),
+            0.0
+        )
+        
+        # Calculate PK (Palm Kernel) yield
+        df_transformed['pk_yield_percentage'] = np.where(
+            df_transformed['FFB_Process'] > 0,
+            (df_transformed['PK_Produce'] / df_transformed['FFB_Process'] * 100).round(2),
+            0.0
+        )
+        
+        # Calculate total oil yield (CPO + PK)
+        df_transformed['total_oil_yield_percentage'] = (
+            df_transformed['cpo_yield_percentage'] + 
+            df_transformed['pk_yield_percentage']
+        ).round(2)
+        
+        # Calculate processing waste percentage
+        processing_output = df_transformed['CPO_Produce'] + df_transformed['PK_Produce']
+        df_transformed['processing_waste_percentage'] = np.where(
+            df_transformed['FFB_Process'] > 0,
+            ((df_transformed['FFB_Process'] - processing_output) / 
+             df_transformed['FFB_Process'] * 100).round(2),
+            0.0
+        )
+        
+        # Calculate oil-to-bunch ratio (efficiency metric)
+        df_transformed['oil_to_bunch_ratio'] = np.where(
+            df_transformed['TBSReceive'] > 0,
+            (processing_output / df_transformed['TBSReceive'] * 100).round(4),
+            0.0
+        )
+        
+        logger.info("Processing metrics calculation completed")
+        return df_transformed
+    
+    def calculate_budget_metrics(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Calculate budget achievement and variance metrics.
+        
+        Args:
+            df: DataFrame with budget data
+            
+        Returns:
+            DataFrame with calculated budget metrics
+        """
+        logger.info("Calculating budget metrics...")
+        
+        df_transformed = df.copy()
+        
+        # Calculate budget achievement percentages
+        df_transformed['ffb_budget_achievement'] = np.where(
+            df_transformed['FFB_Budget'] > 0,
+            (df_transformed['FFB_Process'] / df_transformed['FFB_Budget'] * 100).round(2),
+            0.0
+        )
+        
+        df_transformed['cpo_budget_achievement'] = np.where(
+            df_transformed['CPO_Budget'] > 0,
+            (df_transformed['CPO_Produce'] / df_transformed['CPO_Budget'] * 100).round(2),
+            0.0
+        )
+        
+        df_transformed['pk_budget_achievement'] = np.where(
+            df_transformed['PK_Budget'] > 0,
+            (df_transformed['PK_Produce'] / df_transformed['PK_Budget'] * 100).round(2),
+            0.0
+        )
+        
+        # Calculate budget variance (positive = over budget, negative = under budget)
+        df_transformed['ffb_budget_variance'] = (
+            df_transformed['FFB_Process'] - df_transformed['FFB_Budget']
+        ).round(2)
+        
+        df_transformed['cpo_budget_variance'] = (
+            df_transformed['CPO_Produce'] - df_transformed['CPO_Budget']
+        ).round(2)
+        
+        df_transformed['pk_budget_variance'] = (
+            df_transformed['PK_Produce'] - df_transformed['PK_Budget']
+        ).round(2)
+        
+        # Calculate overall budget performance
+        total_budget = df_transformed['FFB_Budget'] + df_transformed['CPO_Budget'] + df_transformed['PK_Budget']
+        total_actual = df_transformed['FFB_Process'] + df_transformed['CPO_Produce'] + df_transformed['PK_Produce']
+        
+        df_transformed['overall_budget_achievement'] = np.where(
+            total_budget > 0,
+            (total_actual / total_budget * 100).round(2),
+            0.0
+        )
+        
+        df_transformed['overall_budget_variance'] = (total_actual - total_budget).round(2)
+        
+        # Calculate cost efficiency metrics
+        df_transformed['cpo_cost_per_kg'] = np.where(
+            df_transformed['CPO_Produce'] > 0,
+            (df_transformed['CPO_Budget'] / df_transformed['CPO_Produce']).round(2),
+            0.0
+        )
+        
+        df_transformed['pk_cost_per_kg'] = np.where(
+            df_transformed['PK_Produce'] > 0,
+            (df_transformed['PK_Budget'] / df_transformed['PK_Produce']).round(2),
+            0.0
+        )
+        
+        logger.info("Budget metrics calculation completed")
+        return df_transformed
+    
+    def transform_data(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Execute complete data transformation pipeline.
+        
+        Args:
+            df: Raw DataFrame from CSV
+            
+        Returns:
+            Fully transformed DataFrame
+        """
+        logger.info("Starting complete data transformation pipeline...")
+        
+        try:
+            # Step 1: Transform dates
+            df_transformed = self.transform_dates(df)
+            
+            # Step 2: Transform numeric columns
+            df_transformed = self.transform_numeric_columns(df_transformed)
+            
+            # Step 3: Calculate TBS metrics
+            df_transformed = self.calculate_tbs_metrics(df_transformed)
+            
+            # Step 4: Calculate processing metrics
+            df_transformed = self.calculate_processing_metrics(df_transformed)
+            
+            # Step 5: Calculate budget metrics
+            df_transformed = self.calculate_budget_metrics(df_transformed)
+            
+            logger.info(f"Data transformation completed successfully. Final record count: {len(df_transformed)}")
+            logger.info(f"Total columns: {len(df_transformed.columns)}")
+            
+            return df_transformed
+            
+        except Exception as e:
+            logger.error(f"Data transformation failed: {e}")
+            raise
+
+def transform_palm_plantation_data(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Standalone function to transform palm plantation data.
+    
+    Args:
+        df: Raw DataFrame containing palm plantation data
+        
+    Returns:
+        Transformed DataFrame
+    """
+    transformer = DataTransformer()
+    return transformer.transform_data(df)
+
+if __name__ == "__main__":
+    # Test transformation with sample data
+    import sys
+    import os
+    
+    # Add parent directory to path
+    sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    
+    # Test with sample data
+    sample_data = pd.DataFrame({
+        'RSDDT': ['02/01/2024', '03/01/2024', '04/01/2024'],
+        'BUKRS': ['1SBS', '1SBS', '1SBS'],
+        'BUKRS_DESC': ['PT BAKRIE SUMATERA PLANTATION'] * 3,
+        'TBSReceive': [440400, 485340, 650340],
+        'TBSHomeGround': [435130, 446470, 465240],
+        'TBSThirdParty': [5270, 38870, 185100],
+        'FFB_Process': [507590, 388960, 657510],
+        'CPO_Produce': [110921, 82014, 133499],
+        'PK_Produce': [20567, 8597, 26692],
+        'FFB_Budget': [21617.55] * 3,
+        'CPO_Budget': [4437.625] * 3,
+        'PK_Budget': [1019.34] * 3
+    })
+    
+    transformed = transform_palm_plantation_data(sample_data)
+    print(f"Transformation completed. Shape: {transformed.shape}")
+    print(f"New columns added: {len(transformed.columns) - len(sample_data.columns)}")

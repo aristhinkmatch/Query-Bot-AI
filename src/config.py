@@ -5,8 +5,8 @@ from pydantic_settings import BaseSettings
 import warnings
 
 class Settings(BaseSettings):
-    # Database
-    database_url: str = "postgresql://user:password@localhost/querybot"
+    # Database - will be loaded from environment or .env file
+    database_url: str = "sqlite:///./palm_plantation.db"
 
     # AI
     ai_provider: str = "openai"  # Options: openai, qroq, gemini, groq
@@ -23,13 +23,19 @@ class Settings(BaseSettings):
     # Application
     debug: bool = False
     secret_key: str = "change-this-in-production-please"
-    
+
     # Security - CORS origins (comma-separated in environment)
     cors_origins_str: str = "http://localhost:3000,http://localhost:8000"
 
     # API
     api_host: str = "0.0.0.0"
     api_port: int = 8000
+
+    model_config = {
+        "env_file": ".env",
+        "case_sensitive": False,
+        "env_file_encoding": 'utf-8'
+    }
 
     @property
     def cors_origins(self) -> List[str]:
@@ -57,10 +63,5 @@ class Settings(BaseSettings):
                 UserWarning
             )
         return v
-
-    class Config:
-        env_file = ".env"
-        case_sensitive = False
-        env_file_encoding = 'utf-8'
 
 settings = Settings()

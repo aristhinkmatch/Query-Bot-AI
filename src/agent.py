@@ -1,10 +1,11 @@
 import asyncio
-from typing import Any, Optional
+from typing import Any, Optional, Dict, List
 from langchain.tools import Tool
 from langchain_community.utilities import SQLDatabase
 from langchain.prompts import PromptTemplate
 from .config import settings
 from .rag import RAGService
+from .voice_validation import VoiceQueryRequest, VoiceResponseEnhancement, VoiceEnhancedQueryResponse, VoiceQueryContext, VoiceQueryPreprocessor, VoiceResponseFormatter
 import logging
 
 logger = logging.getLogger(__name__)
@@ -278,3 +279,209 @@ SQL QUERY:"""
                 "generated_sql": "",
                 "result": f"Error: {str(e)}"
             }
+
+    async def process_voice_query_async(self, voice_request: VoiceQueryRequest, context: Optional[VoiceQueryContext] = None) -> VoiceEnhancedQueryResponse:
+        """Process voice-transcribed query with voice-specific enhancements"""
+        import time
+        start_time = time.time()
+        
+        try:
+            logger.info(f"Processing voice query: {voice_request.transcribed_text[:100]}...")
+            
+            # Step 1: Preprocess voice text
+            preprocessing_result = VoiceQueryPreprocessor.preprocess_voice_text(
+                voice_request.transcribed_text,
+                voice_request.domain_context
+            )
+            
+            # Step 2: Process with enhanced context if available
+            enhanced_query = preprocessing_result['cleaned_text']
+            
+            # Add domain context if provided
+            if voice_request.domain_context:
+                enhanced_query = f"[{voice_request.domain_context.upper()}] {enhanced_query}"
+            
+            # Add session context if available
+            if context and context.session_history:
+                recent_context = self._extract_recent_context(context.session_history)
+                enhanced_query = f"{recent_context} {enhanced_query}"
+            
+            # Step 3: Process the enhanced query
+            query_result = await self.process_natural_language_query_async(enhanced_query)
+            
+            # Step 4: Get RAG enhancements if enabled
+            rag_context = []
+            if self.rag_enabled and self.rag_service:
+                try:
+                    rag_result = self.rag_service.get_relevant_context(enhanced_query)
+                    rag_context = rag_result.get("schema_context", [])
+                except Exception as e:
+                    logger.warning(f"Failed to get RAG context for voice query: {e}")
+            
+            # Step 5: Format response for voice consumption
+            enhancement = VoiceResponseEnhancement(
+                voice_optimized_formatting=True,
+                enable_rag_enhancement=self.rag_enabled,
+                include_context_suggestions=True
+            )
+            
+            # Create voice-optimized response
+            voice_response = VoiceResponseFormatter.format_for_voice(query_result, enhancement)
+            
+            # Add RAG enhanced context
+            if rag_context:
+                voice_response.rag_enhanced_context = rag_context[:3]  # Top 3 context items
+            
+            # Add domain suggestions based on preprocessing
+            if preprocessing_result['domain_terms']:
+                domain_suggestions = self._generate_domain_suggestions(
+                    preprocessing_result['domain_terms'],
+                    preprocessing_result['intent']
+                )
+                voice_response.domain_suggestions = domain_suggestions
+            
+            # Add related queries based on intent
+            related_queries = self._generate_related_queries(
+                preprocessing_result['intent'],
+                preprocessing_result['extracted_metrics']
+            )
+            voice_response.related_queries = related_queries
+            
+            # Calculate processing time and confidence
+            processing_time = (time.time() - start_time) * 1000
+            confidence_score = self._calculate_voice_confidence(voice_request, preprocessing_result)
+            
+            voice_response.processing_time_ms = processing_time
+            voice_response.confidence_score = confidence_score
+            
+            logger.info(f"Voice query processed successfully in {processing_time:.2f}ms with confidence {confidence_score:.2f}")
+            
+            return voice_response
+            
+        except Exception as e:
+            logger.error(f"Error processing voice query: {e}")
+            raise Exception(f"Error processing voice query: {str(e)}")
+
+    def _extract_recent_context(self, session_history: List[Dict[str, Any]]) -> str:
+        """Extract context from recent session history"""
+        if not session_history:
+            return ""
+        
+        # Get last 3 queries for context
+        recent_queries = session_history[-3:]
+        context_parts = []
+        
+        for item in recent_queries:
+            if isinstance(item, dict) and 'query' in item:
+                context_parts.append(item['query'])
+        
+        return " ".join(context_parts[-2:])  # Last 2 queries for context
+
+    def _generate_domain_suggestions(self, domain_terms: List[str], intent: str) -> List[str]:
+        """Generate domain-specific suggestions based on extracted terms and intent"""
+        
+        suggestions = []
+        
+        # Intent-based suggestions
+        intent_suggestions = {
+            'summary': ['Tampilkan detail breakdown', 'Bandingkan periode sebelumnya', 'Ekspor ke CSV'],
+            'comparison': ['Tampilkan tren histórica', 'Analisis penyebab perubahan', 'Proyeksi periode berikutnya'],
+            'trend': ['Analisis pola musiman', 'Identifikasi anomali', 'Forecast berdasarkan tren'],
+            'detail': ['Tampilkan rangkuman', 'Bandingkan dengan target', 'Buat alert otomatis'],
+            'alert': ['Analisis penyebab', 'Rekomendasi tindakan', 'Setup monitoring'],
+            'forecast': ['Validasi forecast', 'Analisis sensitivitas', 'Setup review berkala']
+        }
+        
+        suggestions.extend(intent_suggestions.get(intent, ['Tampilkan informasi terkait', 'Buat analisis lanjutan']))
+        
+        # Domain term-based suggestions
+        if 'production' in domain_terms or 'yield' in domain_terms:
+            suggestions.extend(['Analisis produktivitas per blok', 'Faktor yang mempengaruhi hasil'])
+        
+        if 'financial' in domain_terms or 'revenue' in domain_terms:
+            suggestions.extend(['Breakdown pendapatan', 'Analisis margin keuntungan'])
+        
+        return suggestions[:5]  # Limit to 5 suggestions
+
+    def _generate_related_queries(self, intent: str, metrics: List[Dict[str, Any]]) -> List[str]:
+        """Generate related queries based on intent and extracted metrics"""
+        
+        related_queries = []
+        
+        # Metric-based related queries
+        for metric in metrics:
+            unit = metric.get('unit', '')
+            if 'ton' in unit:
+                related_queries.append(f"Produksi dalam satuan ton per hectare")
+                related_queries.append(f"Perbandingan hasil ton dengan tahun lalu")
+            elif 'percent' in unit or '%' in unit:
+                related_queries.append(f"Analisis perubahan persentase")
+                related_queries.append(f"Faktor yang mempengaruhi perubahan")
+        
+        # Intent-based related queries
+        if intent == 'summary':
+            related_queries.extend([
+                "Tampilkan breakdown detail",
+                "Bandingkan dengan periode sebelumnya"
+            ])
+        elif intent == 'trend':
+            related_queries.extend([
+                "Proyeksi tren selanjutnya",
+                "Identifikasi pola musiman"
+            ])
+        
+        return related_queries[:3]  # Limit to 3 related queries
+
+    def _calculate_voice_confidence(self, voice_request: VoiceQueryRequest, preprocessing_result: Dict[str, Any]) -> float:
+        """Calculate confidence score for voice query processing"""
+        
+        confidence = 0.5  # Base confidence
+        
+        # Adjust based on voice confidence score
+        if voice_request.voice_confidence_score:
+            confidence += voice_request.voice_confidence_score * 0.3
+        
+        # Adjust based on text clarity (longer, well-formed queries get higher confidence)
+        text_length = len(voice_request.transcribed_text)
+        if text_length > 10:
+            confidence += 0.1
+        if text_length > 30:
+            confidence += 0.1
+        
+        # Adjust based on domain context availability
+        if voice_request.domain_context:
+            confidence += 0.1
+        
+        # Adjust based on extracted terms (more domain terms = higher confidence)
+        domain_terms_count = len(preprocessing_result.get('domain_terms', []))
+        if domain_terms_count > 0:
+            confidence += min(domain_terms_count * 0.05, 0.2)
+        
+        # Adjust based on intent recognition
+        if preprocessing_result.get('intent') != 'general':
+            confidence += 0.1
+        
+        return min(confidence, 1.0)  # Cap at 1.0
+
+    def process_voice_query(self, voice_request: VoiceQueryRequest, context: Optional[VoiceQueryContext] = None) -> VoiceEnhancedQueryResponse:
+        """Synchronous wrapper for voice query processing"""
+        try:
+            # Check if we're already in an async context
+            try:
+                loop = asyncio.get_running_loop()
+                raise RuntimeError("Use process_voice_query_async in async context")
+            except RuntimeError:
+                # No running loop, safe to use asyncio.run()
+                return asyncio.run(self.process_voice_query_async(voice_request, context))
+        except Exception as e:
+            logger.error(f"Error in synchronous voice query processing: {e}")
+            # Return error response
+            from .voice_validation import VoiceEnhancedQueryResponse
+            return VoiceEnhancedQueryResponse(
+                original_response={"error": str(e)},
+                voice_optimizations={"error": True},
+                voice_formatted_summary="Maaf, terjadi kesalahan saat memproses permintaan suara Anda.",
+                processing_time_ms=0.0,
+                confidence_score=0.0,
+                voice_specific_tags=["error"]
+            )

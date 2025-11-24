@@ -13,6 +13,7 @@ from .auth import get_api_key
 from .middleware import LoggingMiddleware, RateLimitMiddleware
 from .cache import cached
 from .validation import QueryRequest, AnalyticsRequest, PaginationParams
+from .voice_validation import VoiceQueryRequest, VoiceQueryContext
 from .exceptions import (
     QueryBotException,
     create_http_exception,
@@ -144,6 +145,53 @@ async def process_query(
         raise  # Re-raise QueryBot exceptions for proper handling
     except Exception as e:
         raise AIProcessingException(f"Failed to process query: {str(e)}")
+
+@app.post("/voice/query")
+async def process_voice_query(
+    request: VoiceQueryRequest,
+    context: VoiceQueryContext = None,
+    db: Session = Depends(get_db),
+    api_key: str = Depends(get_api_key)
+):
+    """Process voice-transcribed query with voice-specific enhancements"""
+    try:
+        agent_instance = get_agent()
+        voice_result = agent_instance.process_voice_query(request, context)
+
+        # Save voice query to database for tracking
+        try:
+            db_query = Query(
+                natural_language_query=request.transcribed_text,
+                generated_sql=voice_result.original_response.get("generated_sql", ""),
+                result=str(voice_result.original_response.get("result", ""))
+            )
+            db.add(db_query)
+            db.commit()
+            db.refresh(db_query)
+        except Exception as db_error:
+            logger.warning(f"Failed to save voice query to database: {db_error}")
+            # Don't fail the request if database save fails
+
+        return {
+            "voice_response": {
+                "summary": voice_result.voice_formatted_summary,
+                "key_metrics": voice_result.key_metrics_extracted,
+                "action_items": voice_result.action_items,
+                "rag_context": voice_result.rag_enhanced_context,
+                "domain_suggestions": voice_result.domain_suggestions,
+                "related_queries": voice_result.related_queries,
+                "processing_time_ms": voice_result.processing_time_ms,
+                "confidence_score": voice_result.confidence_score,
+                "tags": voice_result.voice_specific_tags
+            },
+            "original_response": voice_result.original_response,
+            "query_id": db_query.id if 'db_query' in locals() else None
+        }
+    except QueryBotException:
+        raise  # Re-raise QueryBot exceptions for proper handling
+    except Exception as e:
+        logger.error(f"Failed to process voice query: {str(e)}", exc_info=True)
+        raise AIProcessingException(f"Failed to process voice query: {str(e)}")
 
 @app.post("/analytics")
 async def perform_analytics(
